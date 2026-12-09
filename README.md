@@ -88,6 +88,22 @@ Lucas2_Mesai/
 | `/aktif-mesailer` | Anlık görevdeki tüm personelleri listeler. |
 | `/mesai-rapor` | Sunucu geneli tüm mesai istatistiklerini raporlar. |
 | `/mesai-bitir-yetkili [üye]` | Açık unutulmuş bir mesaiyi yönetici olarak sonlandırır. |
+| `/kurulum-yedek` | Veritabanı yedeklerinin gönderileceği **gizli** `#veritabani-yedek` kanalını oluşturur (yalnızca yöneticiler görür). |
+| `/yedek-al` | Veritabanının anında yedeğini alıp yedek kanalına gönderir (deploy öncesi önerilir). |
+
+---
+
+## 💾 Otomatik Yedekleme
+
+- **Gece yedeği:** Her gece **23:59**'da (`TIMEZONE`) veritabanının tutarlı bir kopyası `#veritabani-yedek` kanalına dosya olarak gönderilir. Sunucuda da `data/backups/` altında son 7 yedek saklanır.
+- **Yedekten geri yükleme:**
+  ```bash
+  cd /opt/Lucas2_Mesai
+  docker compose down
+  cp data/mesai.db data/mesai.db.eski       # mevcut dosyayı sakla
+  cp /indirilen/mesai-yedek-XXXX.db data/mesai.db
+  docker compose up -d
+  ```
 
 ---
 

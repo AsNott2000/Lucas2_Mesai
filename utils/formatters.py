@@ -711,3 +711,71 @@ def create_report_and_reset_summary_embed(
     return embed
 
 
+def format_file_size(size_bytes: int) -> str:
+    """Bayt cinsinden boyutu okunabilir metne dönüştürür (Örn: '88.0 KB')."""
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+def create_backup_embed(
+    file_name: str,
+    size_bytes: int,
+    status_counts: Dict[str, int],
+    created_at: datetime,
+    triggered_by: Optional[str] = None,
+    file_attached: bool = True,
+) -> discord.Embed:
+    """#veritabani-yedek kanalına gönderilen yedek bilgilendirme embedi."""
+    if file_attached:
+        title = "💾 Veritabanı Yedeği"
+        color = 0x1ABC9C
+    else:
+        title = "⚠️ Veritabanı Yedeği Discord'a Yüklenemedi"
+        color = 0xE67E22
+
+    embed = discord.Embed(title=title, color=color)
+    unix = to_unix_timestamp(created_at)
+    embed.add_field(name="🕒 Yedek Zamanı", value=f"<t:{unix}:F>", inline=False)
+    embed.add_field(name="📁 Dosya", value=f"`{file_name}`", inline=True)
+    embed.add_field(name="📦 Boyut", value=format_file_size(size_bytes), inline=True)
+    embed.add_field(
+        name="🧾 Tür",
+        value=f"Manuel (`{triggered_by}`)" if triggered_by else "Otomatik gece yedeği",
+        inline=True,
+    )
+
+    total = sum(status_counts.values())
+    labels = {
+        "ACTIVE": "🟢 Aktif",
+        "COMPLETED": "✅ Tamamlanan",
+        "AFK_CLOSED": "⚠️ AFK ile Kapanan",
+        "FORCE_CLOSED": "👮 Yetkili Kapattı",
+        "MANUAL_ADJUST": "⏱️ Manuel Düzenleme",
+    }
+    lines = [f"{labels.get(status, status)}: **{count}**" for status, count in sorted(status_counts.items())]
+    lines.append(f"📊 Toplam: **{total}** kayıt")
+    embed.add_field(name="Yedekteki Mesai Kayıtları", value="\n".join(lines), inline=False)
+
+    if not file_attached:
+        embed.add_field(
+            name="ℹ️ Not",
+            value="Dosya Discord yükleme sınırını aştığı için eklenemedi. Yedek sunucuda `data/backups/` klasöründe duruyor.",
+            inline=False,
+        )
+
+    embed.set_footer(text="Geri yüklemek için: bot durdurulur, dosya data/mesai.db olarak değiştirilir, bot başlatılır.")
+    embed.timestamp = datetime.now(timezone.utc)
+    return embed
+
+def create_backup_failed_embed(error_message: str) -> discord.Embed:
+    """Yedekleme başarısız olduğunda log kanalına giden uyarı embedi."""
+    embed = discord.Embed(
+        title="❌ Veritabanı Yedeği Alınamadı",
+        description=f"Gece yedeği sırasında hata oluştu:\n```{error_message[:900]}```",
+        color=0xE74C3C,
+    )
+    embed.set_footer(text="Lucas2 Mesai Denetim Günlüğü")
+    embed.timestamp = datetime.now(timezone.utc)
+    return embed

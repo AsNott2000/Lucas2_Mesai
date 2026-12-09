@@ -27,6 +27,7 @@ wheels/
 .env
 data/*.db
 data/*.sqlite3
+data/backups/
 
 # IDEs & OS
 .vscode/

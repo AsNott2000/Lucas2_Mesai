@@ -9,6 +9,7 @@ ENV/
 .env
 data/*.db
 data/*.sqlite3
+data/backups/
 .git
 .gitignore
 .dockerignore

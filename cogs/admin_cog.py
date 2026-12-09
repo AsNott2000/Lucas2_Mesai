@@ -8,6 +8,7 @@ from config import config
 from database import db
 from services.panel_manager import panel_manager
 from services.notification_service import notification_service
+from services.backup_service import backup_service
 from views.admin_view import AdminView
 from views.shift_view import ShiftView
 from utils.permissions import has_admin_permission
@@ -227,6 +228,11 @@ class AdminCog(commands.Cog):
                 await db.set_setting(guild.id, db_msg_key, str(msg.id))
 
             created_channels.append(f"• {target_ch.mention} ({desc})")
+
+        # Yedek kanalı diğerlerinden farklı olarak gizli (yalnızca yöneticiler) oluşturulur
+        backup_ch = await backup_service.ensure_backup_channel(guild)
+        if backup_ch:
+            created_channels.append(f"• {backup_ch.mention} (Gece Veritabanı Yedekleri - gizli)")
 
         response_text = "🎉 **Otomatik Kurulum Başarıyla Tamamlandı!**\n\nAşağıdaki kanallar ve paneller aktif edildi:\n" + "\n".join(created_channels)
         await interaction.followup.send(response_text, ephemeral=True)
