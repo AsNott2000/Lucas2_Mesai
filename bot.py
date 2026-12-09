@@ -48,7 +48,7 @@ class Lucas2MesaiBot(commands.Bot):
         logger.info("Kalıcı View bileşenleri (ShiftView, AdminView, AFKVerificationView) başarıyla kaydedildi.")
 
         # Cog modüllerini yükle
-        cogs = ["cogs.shift_cog", "cogs.admin_cog", "cogs.tracker_cog", "cogs.backup_cog"]
+        cogs = ["cogs.shift_cog", "cogs.admin_cog", "cogs.tracker_cog", "cogs.backup_cog", "cogs.connection_cog"]
         for cog in cogs:
             try:
                 await self.load_extension(cog)
@@ -107,7 +107,9 @@ def main():
 
     bot = Lucas2MesaiBot()
     try:
-        bot.run(config.DISCORD_TOKEN)
+        # log_handler=None: discord.py kendi (renkli) log handler'ını eklemesin.
+        # Aksi halde yukarıdaki basicConfig ile birlikte her log satırı iki kez yazılıyordu.
+        bot.run(config.DISCORD_TOKEN, log_handler=None)
     except discord.LoginFailure:
         logger.critical("HATA: Geçersiz Discord Bot Tokeni! Lütfen .env dosyanızı kontrol ediniz.")
     except Exception as e:

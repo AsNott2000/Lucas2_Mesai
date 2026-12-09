@@ -93,7 +93,7 @@ Lucas2_Mesai/
 
 ---
 
-## 💾 Otomatik Yedekleme
+## 💾 Otomatik Yedekleme ve Bağlantı İzleme
 
 - **Gece yedeği:** Her gece **23:59**'da (`TIMEZONE`) veritabanının tutarlı bir kopyası `#veritabani-yedek` kanalına dosya olarak gönderilir. Sunucuda da `data/backups/` altında son 7 yedek saklanır.
 - **Yedekten geri yükleme:**
@@ -104,6 +104,7 @@ Lucas2_Mesai/
   cp /indirilen/mesai-yedek-XXXX.db data/mesai.db
   docker compose up -d
   ```
+- **Bağlantı kesintisi bildirimi:** Discord bağlantısı `CONNECTION_ALERT_THRESHOLD_SECONDS` (varsayılan 30 sn) süresinden uzun koparsa, bağlantı geri geldiğinde log kanalına kesinti süresiyle birlikte bildirim gönderilir.
 
 ---
 

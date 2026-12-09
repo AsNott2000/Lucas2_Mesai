@@ -779,3 +779,31 @@ def create_backup_failed_embed(error_message: str) -> discord.Embed:
     embed.set_footer(text="Lucas2 Mesai Denetim Günlüğü")
     embed.timestamp = datetime.now(timezone.utc)
     return embed
+
+def create_connection_outage_embed(
+    disconnected_at: datetime,
+    reconnected_at: datetime,
+    duration_seconds: float,
+    resumed: bool,
+) -> discord.Embed:
+    """Discord bağlantı kesintisi sonrası log kanalına giden bildirim embedi."""
+    embed = discord.Embed(
+        title="📡 Discord Bağlantı Kesintisi",
+        description=(
+            "Bot bir süre Discord'a bağlanamadı. Bu sürede butonlar ve komutlar çalışmadı; "
+            "personel **\"Etkileşim başarısız oldu\"** hatası almış olabilir."
+        ),
+        color=0xE67E22,
+    )
+    embed.add_field(name="🔌 Kopma", value=f"<t:{to_unix_timestamp(disconnected_at)}:T>", inline=True)
+    embed.add_field(name="✅ Geri Gelme", value=f"<t:{to_unix_timestamp(reconnected_at)}:T>", inline=True)
+    embed.add_field(name="⏱️ Kesinti Süresi", value=f"**{format_duration(int(duration_seconds))}**", inline=True)
+    embed.add_field(
+        name="🔄 Oturum",
+        value="Devam ettirildi (kaçırılan olaylar Discord tarafından iletildi)" if resumed
+        else "Yeni oturum açıldı (kesinti sırasındaki olaylar kayboldu)",
+        inline=False,
+    )
+    embed.set_footer(text="Lucas2 Mesai Denetim Günlüğü")
+    embed.timestamp = datetime.now(timezone.utc)
+    return embed
