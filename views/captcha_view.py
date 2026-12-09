@@ -11,6 +11,7 @@ from utils.formatters import (
     create_captcha_success_embed,
     create_captcha_failed_embed,
     create_error_embed,
+    create_warning_embed,
     create_log_embed,
     format_duration,
 )
@@ -91,7 +92,16 @@ class CaptchaVerificationView(discord.ui.View):
 
             # Veritabanında doğrulamayı güncelle
             guild_id = self.challenge.guild_id or interaction.guild_id
-            if guild_id:
+            if guild_id and self.challenge.shift_id is not None:
+                # Yalnızca CAPTCHA'nın gönderildiği mesaiyi doğrula
+                updated = await db.update_last_verified(
+                    guild_id, user.id, now, shift_id=self.challenge.shift_id
+                )
+                if not updated:
+                    await self._respond_stale(interaction)
+                    return
+                logger.info(f"Kullanıcı {user.display_name} (ID: {user.id}) CAPTCHA'yı başarıyla tamamladı (Sunucu: {guild_id}).")
+            elif guild_id:
                 await db.update_last_verified(guild_id, user.id, now)
                 logger.info(f"Kullanıcı {user.display_name} (ID: {user.id}) CAPTCHA'yı başarıyla tamamladı (Sunucu: {guild_id}).")
             else:
@@ -129,8 +139,14 @@ class CaptchaVerificationView(discord.ui.View):
             guild_id=guild_id or 0,
             user_id=user.id,
             end_time=now,
-            note=f"CAPTCHA Başarısız / AFK ({config.AFK_PENALTY_MINUTES} dk kesildi)"
+            note=f"CAPTCHA Başarısız / AFK ({config.AFK_PENALTY_MINUTES} dk kesildi)",
+            shift_id=self.challenge.shift_id,
         )
+
+        if not success and self.challenge.shift_id is not None:
+            # CAPTCHA'nın ait olduğu mesai artık aktif değil; kullanıcının diğer mesaisine ceza uygulanmaz
+            await self._respond_stale(interaction)
+            return
 
         duration_sec = result_data["duration_seconds"] if result_data else 0
         raw_duration_sec = result_data.get("raw_duration_seconds", duration_sec) if result_data else 0
@@ -177,6 +193,29 @@ class CaptchaVerificationView(discord.ui.View):
             await panel_manager.send_audit_log(guild, log_embed)
             await panel_manager.update_all_panels(guild)
 
+        self.stop()
+
+    async def _respond_stale(self, interaction: discord.Interaction) -> None:
+        """CAPTCHA'nın ait olduğu mesai artık aktif değilse kullanıcıyı bilgilendirir."""
+        logger.info(
+            f"Kullanıcı ID {self.challenge.user_id} geçersiz bir CAPTCHA'yı yanıtladı "
+            f"(mesai #{self.challenge.shift_id} artık aktif değil); işlem yapılmadı."
+        )
+        embed = create_warning_embed(
+            title="Doğrulama Artık Geçerli Değil",
+            message=(
+                "Bu doğrulama, artık aktif olmayan bir mesaiye aitti "
+                "(mesai bitirilmiş veya süre aşımı nedeniyle kapatılmış).\n\n"
+                "Mevcut mesainiz bu işlemden **etkilenmedi**."
+            ),
+        )
+        try:
+            if interaction.message:
+                await interaction.response.edit_message(embed=embed, view=self)
+            else:
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception as e:
+            logger.warning(f"Geçersiz CAPTCHA mesajı düzenlenirken hata: {e}")
         self.stop()
 
     async def on_timeout(self) -> None:

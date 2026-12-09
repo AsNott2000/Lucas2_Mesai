@@ -25,6 +25,8 @@ class CaptchaChallenge:
     timeout_seconds: int = 60
     solved: bool = False
     failed: bool = False
+    # CAPTCHA'nın gönderildiği mesai. Kullanıcı sonradan yeni mesai açsa bile eski CAPTCHA ona dokunamaz.
+    shift_id: Optional[int] = None
 
 # Doğrulama için kullanılacak zengin nesne ve emoji kategorileri
 CAPTCHA_ITEMS_POOL: List[Dict[str, str]] = [
@@ -60,7 +62,8 @@ def generate_captcha_challenge(
     user_id: int,
     guild_id: Optional[int] = None,
     option_count: int = 4,
-    timeout_seconds: int = 60
+    timeout_seconds: int = 60,
+    shift_id: Optional[int] = None
 ) -> CaptchaChallenge:
     """
     Rastgele hedef nesne ve yanıltıcı şıklardan oluşan dinamik bir CAPTCHA oturumu üretir.
@@ -69,6 +72,7 @@ def generate_captcha_challenge(
     :param guild_id: Mesainin ait olduğu sunucu ID'si
     :param option_count: Toplam gösterilecek buton sayısı (varsayılan 4)
     :param timeout_seconds: Yanıt verilmesi gereken süre (saniye)
+    :param shift_id: CAPTCHA'nın ait olduğu mesai kaydının ID'si
     :return: CaptchaChallenge nesnesi
     """
     session_id = uuid.uuid4().hex[:12]
@@ -110,5 +114,6 @@ def generate_captcha_challenge(
         target_name=target["name"],
         target_emoji=target["emoji"],
         options=options,
-        timeout_seconds=timeout_seconds
+        timeout_seconds=timeout_seconds,
+        shift_id=shift_id
     )

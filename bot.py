@@ -40,6 +40,12 @@ class Lucas2MesaiBot(commands.Bot):
         await db.init_db()
         logger.info(f"Veritabanı hazır: {config.DATABASE_PATH}")
 
+        # CAPTCHA butonları yalnızca bellekte tutulur; yeniden başlatmadan önce gönderilmiş ve
+        # artık tıklanamayacak CAPTCHA'lar yüzünden kimse haksız AFK cezası almasın.
+        cleared = await db.clear_pending_verifications()
+        if cleared:
+            logger.info(f"Yeniden başlatma öncesinden kalan {cleared} bekleyen CAPTCHA sıfırlandı; yenileri gönderilecek.")
+
         # Kalıcı (Persistent) View bileşenlerini kaydet
         # Bu işlem sayesinde bot yeniden başlatılsa bile eski butonlar çalışmaya devam eder
         self.add_view(ShiftView())

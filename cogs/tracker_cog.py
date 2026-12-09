@@ -89,13 +89,22 @@ class TrackerCog(commands.Cog):
                 if not verification_sent_dt:
                     elapsed_since_verified = (now - last_verified_dt).total_seconds()
                     if elapsed_since_verified >= afk_interval_sec:
-                        await self._send_afk_verification_prompt(guild, member, user_id, now)
+                        await self._send_afk_verification_prompt(
+                            guild, member, user_id, now, shift_id=shift["id"]
+                        )
 
                 # DURUM 2: Doğrulama mesajı gönderilmiş ve bekleme süresi aşılmış
                 else:
                     elapsed_since_prompt = (now - verification_sent_dt).total_seconds()
                     if elapsed_since_prompt >= timeout_sec:
-                        await self._handle_afk_timeout(guild, member, user_id, now)
+                        # Karar, döngü başındaki snapshot'a göre verildi. DB'ye shift_id ve
+                        # snapshot'taki verification_sent_at gönderilir; kullanıcı arada CAPTCHA'yı
+                        # çözdüyse veya mesaiyi değiştirdiyse kapatma yapılmaz.
+                        await self._handle_afk_timeout(
+                            guild, member, user_id, now,
+                            shift_id=shift["id"],
+                            expected_verification_sent_at=verification_sent_str,
+                        )
 
             # Her 1 dakikada bir (4 döngüde bir) canlı panelleri güncelle
             if self._loop_counter % 4 == 0:
@@ -117,10 +126,15 @@ class TrackerCog(commands.Cog):
         logger.info("AFK / CAPTCHA ve Canlı Panel Takip Döngüsü (TrackerLoop) başlatıldı.")
 
     async def _send_afk_verification_prompt(
-        self, guild: discord.Guild, member: Optional[discord.Member], user_id: int, now: datetime
+        self, guild: discord.Guild, member: Optional[discord.Member], user_id: int, now: datetime,
+        shift_id: Optional[int] = None,
     ):
         """Kullanıcıya DM veya kanal üzerinden 45 dakikalık dinamik CAPTCHA doğrulama mesajı gönderir."""
-        await db.set_verification_sent(guild.id, user_id, now)
+        claimed = await db.set_verification_sent(guild.id, user_id, now, shift_id=shift_id)
+        if shift_id is not None and not claimed:
+            # Snapshot'tan sonra mesai kapandı/değişti veya zaten bekleyen bir doğrulaması var
+            logger.info(f"Kullanıcı ID {user_id} için CAPTCHA atlandı: mesai #{shift_id} artık uygun değil.")
+            return
 
         user_obj = member
         if not user_obj:
@@ -138,7 +152,8 @@ class TrackerCog(commands.Cog):
             user_id=user_id,
             guild_id=guild.id,
             option_count=4,
-            timeout_seconds=timeout_sec
+            timeout_seconds=timeout_sec,
+            shift_id=shift_id
         )
 
         embed = create_captcha_prompt_embed(
@@ -181,17 +196,23 @@ class TrackerCog(commands.Cog):
                     logger.warning(f"Kanal üzerinden CAPTCHA uyarısı gönderilemedi: {e}")
 
     async def _handle_afk_timeout(
-        self, guild: discord.Guild, member: Optional[discord.Member], user_id: int, now: datetime
+        self, guild: discord.Guild, member: Optional[discord.Member], user_id: int, now: datetime,
+        shift_id: Optional[int] = None,
+        expected_verification_sent_at: Optional[str] = None,
     ):
         """Doğrulama yapmayan personelin mesaisini otomatik kapatır, belirlenen ceza süresini siler ve loglar."""
         success, result_data, msg = await db.end_shift_afk(
             guild_id=guild.id,
             user_id=user_id,
             end_time=now,
-            note=f"CAPTCHA Başarısız / AFK ({config.AFK_PENALTY_MINUTES} dk kesildi)"
+            note=f"CAPTCHA Başarısız / AFK ({config.AFK_PENALTY_MINUTES} dk kesildi)",
+            shift_id=shift_id,
+            expected_verification_sent_at=expected_verification_sent_at,
         )
 
         if not success or not result_data:
+            if shift_id is not None:
+                logger.info(f"Kullanıcı ID {user_id} için AFK kapatma atlandı (mesai #{shift_id}): {msg}")
             return
 
         duration_sec = result_data["duration_seconds"]

@@ -227,13 +227,31 @@ class DatabaseManager:
                 }
                 return True, result_data, "Mesai başarıyla sonlandırıldı."
 
+    async def _get_shift_by_id(self, shift_id: int) -> Optional[Dict[str, Any]]:
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            async with conn.execute("SELECT * FROM shifts WHERE id = ?", (shift_id,)) as cursor:
+                row = await cursor.fetchone()
+                return dict(row) if row else None
+
     async def end_shift_afk(
-        self, guild_id: int, user_id: int, end_time: Optional[datetime] = None, note: Optional[str] = None
+        self,
+        guild_id: int,
+        user_id: int,
+        end_time: Optional[datetime] = None,
+        note: Optional[str] = None,
+        shift_id: Optional[int] = None,
+        expected_verification_sent_at: Optional[str] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
         """
         AFK doğrulama süresi aşımı nedeniyle mesaiyi otomatik sonlandırır.
         Son 61 dakikalık dilim mesai süresinden silinir/düşülür.
         Toplam süre 61 dakikadan az ise oturum süresi 0 sn (geçersiz) olarak kayda geçer.
+
+        shift_id verilirse yalnızca O mesai kapatılır (kullanıcının sonradan açtığı yeni bir mesai değil).
+        expected_verification_sent_at verilirse, mesainin doğrulama durumu karar anındaki ile
+        aynı değilse (ör. kullanıcı arada CAPTCHA'yı çözdüyse) mesai kapatılmaz.
+        Kontrol ve güncelleme aynı kilit içinde yapıldığı için atomiktir.
         """
         if end_time is None:
             end_time = datetime.now(timezone.utc)
@@ -241,7 +259,22 @@ class DatabaseManager:
             end_time = end_time.replace(tzinfo=timezone.utc)
 
         async with self._lock:
-            active = await self.get_active_shift(guild_id, user_id)
+            if shift_id is not None:
+                active = await self._get_shift_by_id(shift_id)
+                if (
+                    not active
+                    or active["status"] != "ACTIVE"
+                    or active["guild_id"] != guild_id
+                    or active["user_id"] != user_id
+                ):
+                    return False, None, "Mesai artık aktif değil."
+                if (
+                    expected_verification_sent_at is not None
+                    and active["verification_sent_at"] != expected_verification_sent_at
+                ):
+                    return False, None, "Mesainin doğrulama durumu değişti; kapatılmadı."
+            else:
+                active = await self.get_active_shift(guild_id, user_id)
             if not active:
                 return False, None, "Aktif mesai bulunamadı."
 
@@ -261,9 +294,9 @@ class DatabaseManager:
                 conn.row_factory = aiosqlite.Row
                 await conn.execute(
                     """
-                    UPDATE shifts 
+                    UPDATE shifts
                     SET end_time = ?, duration_seconds = ?, status = 'AFK_CLOSED', note = ?
-                    WHERE id = ?
+                    WHERE id = ? AND status = 'ACTIVE'
                     """,
                     (end_time.isoformat(), final_duration_seconds, note_text, shift_id)
                 )
@@ -300,48 +333,92 @@ class DatabaseManager:
                 return True, result_data, "Mesai AFK zaman aşımı ve ceza uygulanarak sonlandırıldı."
 
     async def update_last_verified(
-        self, guild_id: int, user_id: int, verified_at: Optional[datetime] = None
+        self, guild_id: int, user_id: int, verified_at: Optional[datetime] = None,
+        shift_id: Optional[int] = None,
     ) -> bool:
-        """Kullanıcının aktiflik doğrulama zamanını yeniler ve bekleyen doğrulama durumunu temizler."""
+        """
+        Kullanıcının aktiflik doğrulama zamanını yeniler ve bekleyen doğrulama durumunu temizler.
+        shift_id verilirse yalnızca o mesai (hâlâ aktifse) güncellenir.
+        """
         if verified_at is None:
             verified_at = datetime.now(timezone.utc)
         elif verified_at.tzinfo is None:
             verified_at = verified_at.replace(tzinfo=timezone.utc)
 
+        if shift_id is not None:
+            query = """
+                UPDATE shifts
+                SET last_verified_at = ?, verification_sent_at = NULL
+                WHERE id = ? AND guild_id = ? AND user_id = ? AND status = 'ACTIVE'
+            """
+            params = (verified_at.isoformat(), shift_id, guild_id, user_id)
+        else:
+            query = """
+                UPDATE shifts
+                SET last_verified_at = ?, verification_sent_at = NULL
+                WHERE guild_id = ? AND user_id = ? AND status = 'ACTIVE'
+            """
+            params = (verified_at.isoformat(), guild_id, user_id)
+
         async with self._lock:
             async with aiosqlite.connect(self.db_path) as conn:
-                cursor = await conn.execute(
-                    """
-                    UPDATE shifts 
-                    SET last_verified_at = ?, verification_sent_at = NULL
-                    WHERE guild_id = ? AND user_id = ? AND status = 'ACTIVE'
-                    """,
-                    (verified_at.isoformat(), guild_id, user_id)
-                )
+                cursor = await conn.execute(query, params)
                 await conn.commit()
                 return cursor.rowcount > 0
 
     async def set_verification_sent(
-        self, guild_id: int, user_id: int, sent_at: Optional[datetime] = None
+        self, guild_id: int, user_id: int, sent_at: Optional[datetime] = None,
+        shift_id: Optional[int] = None,
     ) -> bool:
-        """Kullanıcıya AFK doğrulama mesajı gönderildiğinde zaman damgasını işler."""
+        """
+        Kullanıcıya AFK doğrulama mesajı gönderildiğinde zaman damgasını işler.
+        shift_id verilirse yalnızca o mesai hâlâ aktifse ve bekleyen bir doğrulaması yoksa işaretlenir;
+        False dönerse doğrulama mesajı gönderilmemelidir.
+        """
         if sent_at is None:
             sent_at = datetime.now(timezone.utc)
         elif sent_at.tzinfo is None:
             sent_at = sent_at.replace(tzinfo=timezone.utc)
 
+        if shift_id is not None:
+            query = """
+                UPDATE shifts
+                SET verification_sent_at = ?
+                WHERE id = ? AND guild_id = ? AND user_id = ? AND status = 'ACTIVE'
+                  AND verification_sent_at IS NULL
+            """
+            params = (sent_at.isoformat(), shift_id, guild_id, user_id)
+        else:
+            query = """
+                UPDATE shifts
+                SET verification_sent_at = ?
+                WHERE guild_id = ? AND user_id = ? AND status = 'ACTIVE'
+            """
+            params = (sent_at.isoformat(), guild_id, user_id)
+
+        async with self._lock:
+            async with aiosqlite.connect(self.db_path) as conn:
+                cursor = await conn.execute(query, params)
+                await conn.commit()
+                return cursor.rowcount > 0
+
+    async def clear_pending_verifications(self) -> int:
+        """
+        Bot açılışında çağrılır. CAPTCHA butonları yalnızca bellekte tutulduğu için yeniden
+        başlatmada kaybolur; cevaplanamayacak bekleyen doğrulamalar sıfırlanır ki kullanıcı
+        haksız AFK cezası almasın. Tracker bir sonraki turda yeni CAPTCHA gönderir.
+        """
         async with self._lock:
             async with aiosqlite.connect(self.db_path) as conn:
                 cursor = await conn.execute(
                     """
-                    UPDATE shifts 
-                    SET verification_sent_at = ?
-                    WHERE guild_id = ? AND user_id = ? AND status = 'ACTIVE'
-                    """,
-                    (sent_at.isoformat(), guild_id, user_id)
+                    UPDATE shifts
+                    SET verification_sent_at = NULL
+                    WHERE status = 'ACTIVE' AND verification_sent_at IS NOT NULL
+                    """
                 )
                 await conn.commit()
-                return cursor.rowcount > 0
+                return cursor.rowcount
 
     async def get_all_active_shifts(self, guild_id: int) -> List[Dict[str, Any]]:
         """Sunucuda devam eden tüm aktif mesaileri listeler."""
