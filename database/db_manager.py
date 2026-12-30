@@ -55,6 +55,12 @@ class DatabaseManager:
                     await conn.execute("ALTER TABLE shifts ADD COLUMN last_verified_at TEXT")
                 if "verification_sent_at" not in columns:
                     await conn.execute("ALTER TABLE shifts ADD COLUMN verification_sent_at TEXT")
+                # Bekleyen CAPTCHA'nın oturum ID'si ve doğru cevabı. Cevap Discord'a (custom_id'ye)
+                # konmaz; bot yeniden başlasa bile tıklamalar buradan doğrulanır.
+                if "captcha_session" not in columns:
+                    await conn.execute("ALTER TABLE shifts ADD COLUMN captcha_session TEXT")
+                if "captcha_target" not in columns:
+                    await conn.execute("ALTER TABLE shifts ADD COLUMN captcha_target TEXT")
 
             # Performans için indeksler
             await conn.execute("""
@@ -259,78 +265,97 @@ class DatabaseManager:
             end_time = end_time.replace(tzinfo=timezone.utc)
 
         async with self._lock:
-            if shift_id is not None:
-                active = await self._get_shift_by_id(shift_id)
-                if (
-                    not active
-                    or active["status"] != "ACTIVE"
-                    or active["guild_id"] != guild_id
-                    or active["user_id"] != user_id
-                ):
-                    return False, None, "Mesai artık aktif değil."
-                if (
-                    expected_verification_sent_at is not None
-                    and active["verification_sent_at"] != expected_verification_sent_at
-                ):
-                    return False, None, "Mesainin doğrulama durumu değişti; kapatılmadı."
-            else:
-                active = await self.get_active_shift(guild_id, user_id)
-            if not active:
-                return False, None, "Aktif mesai bulunamadı."
+            return await self._end_shift_afk_locked(
+                guild_id, user_id, end_time, note, shift_id, expected_verification_sent_at
+            )
 
-            shift_id = active["id"]
-            start_time_str = active["start_time"]
-            start_dt = datetime.fromisoformat(start_time_str)
-            if start_dt.tzinfo is None:
-                start_dt = start_dt.replace(tzinfo=timezone.utc)
+    async def _end_shift_afk_locked(
+        self,
+        guild_id: int,
+        user_id: int,
+        end_time: Optional[datetime] = None,
+        note: Optional[str] = None,
+        shift_id: Optional[int] = None,
+        expected_verification_sent_at: Optional[str] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        """end_shift_afk ile aynı; çağıran self._lock'u zaten almış olmalıdır."""
+        if end_time is None:
+            end_time = datetime.now(timezone.utc)
+        elif end_time.tzinfo is None:
+            end_time = end_time.replace(tzinfo=timezone.utc)
 
-            raw_duration_seconds = max(0, int((end_time - start_dt).total_seconds()))
-            penalty_seconds = config.AFK_PENALTY_MINUTES * 60  # 61 * 60 = 3660 sn
-            final_duration_seconds = max(0, raw_duration_seconds - penalty_seconds)
-            deducted_seconds = min(raw_duration_seconds, penalty_seconds)
-            note_text = note or f"AFK - Doğrulama Yapılmadı ({config.AFK_PENALTY_MINUTES} dk düşüldü)"
+        if shift_id is not None:
+            active = await self._get_shift_by_id(shift_id)
+            if (
+                not active
+                or active["status"] != "ACTIVE"
+                or active["guild_id"] != guild_id
+                or active["user_id"] != user_id
+            ):
+                return False, None, "Mesai artık aktif değil."
+            if (
+                expected_verification_sent_at is not None
+                and active["verification_sent_at"] != expected_verification_sent_at
+            ):
+                return False, None, "Mesainin doğrulama durumu değişti; kapatılmadı."
+        else:
+            active = await self.get_active_shift(guild_id, user_id)
+        if not active:
+            return False, None, "Aktif mesai bulunamadı."
 
-            async with aiosqlite.connect(self.db_path) as conn:
-                conn.row_factory = aiosqlite.Row
-                await conn.execute(
-                    """
-                    UPDATE shifts
-                    SET end_time = ?, duration_seconds = ?, status = 'AFK_CLOSED', note = ?
-                    WHERE id = ? AND status = 'ACTIVE'
-                    """,
-                    (end_time.isoformat(), final_duration_seconds, note_text, shift_id)
-                )
-                await conn.commit()
+        shift_id = active["id"]
+        start_time_str = active["start_time"]
+        start_dt = datetime.fromisoformat(start_time_str)
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=timezone.utc)
 
-                # Kullanıcının genel toplam istatistiklerini hesapla
-                async with conn.execute(
-                    """
-                    SELECT COUNT(CASE WHEN status != 'MANUAL_ADJUST' THEN 1 END) as total_shifts,
-                           COALESCE(SUM(duration_seconds), 0) as total_seconds
-                    FROM shifts
-                    WHERE guild_id = ? AND user_id = ? AND status IN ('COMPLETED', 'FORCE_CLOSED', 'AFK_CLOSED', 'MANUAL_ADJUST')
-                    """,
-                    (guild_id, user_id)
-                ) as cur_stats:
-                    stats_row = await cur_stats.fetchone()
-                    total_shifts = stats_row["total_shifts"] if stats_row else 1
-                    total_seconds = max(0, stats_row["total_seconds"]) if stats_row else final_duration_seconds
+        raw_duration_seconds = max(0, int((end_time - start_dt).total_seconds()))
+        penalty_seconds = config.AFK_PENALTY_MINUTES * 60  # 61 * 60 = 3660 sn
+        final_duration_seconds = max(0, raw_duration_seconds - penalty_seconds)
+        deducted_seconds = min(raw_duration_seconds, penalty_seconds)
+        note_text = note or f"AFK - Doğrulama Yapılmadı ({config.AFK_PENALTY_MINUTES} dk düşüldü)"
 
-                result_data = {
-                    "id": shift_id,
-                    "guild_id": guild_id,
-                    "user_id": user_id,
-                    "user_name": active["user_name"],
-                    "start_time": start_dt,
-                    "end_time": end_time,
-                    "raw_duration_seconds": raw_duration_seconds,
-                    "deducted_seconds": deducted_seconds,
-                    "duration_seconds": final_duration_seconds,
-                    "penalty_applied": True,
-                    "total_completed_shifts": total_shifts,
-                    "total_lifetime_seconds": total_seconds,
-                }
-                return True, result_data, "Mesai AFK zaman aşımı ve ceza uygulanarak sonlandırıldı."
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute(
+                """
+                UPDATE shifts
+                SET end_time = ?, duration_seconds = ?, status = 'AFK_CLOSED', note = ?
+                WHERE id = ? AND status = 'ACTIVE'
+                """,
+                (end_time.isoformat(), final_duration_seconds, note_text, shift_id)
+            )
+            await conn.commit()
+
+            # Kullanıcının genel toplam istatistiklerini hesapla
+            async with conn.execute(
+                """
+                SELECT COUNT(CASE WHEN status != 'MANUAL_ADJUST' THEN 1 END) as total_shifts,
+                       COALESCE(SUM(duration_seconds), 0) as total_seconds
+                FROM shifts
+                WHERE guild_id = ? AND user_id = ? AND status IN ('COMPLETED', 'FORCE_CLOSED', 'AFK_CLOSED', 'MANUAL_ADJUST')
+                """,
+                (guild_id, user_id)
+            ) as cur_stats:
+                stats_row = await cur_stats.fetchone()
+                total_shifts = stats_row["total_shifts"] if stats_row else 1
+                total_seconds = max(0, stats_row["total_seconds"]) if stats_row else final_duration_seconds
+
+            result_data = {
+                "id": shift_id,
+                "guild_id": guild_id,
+                "user_id": user_id,
+                "user_name": active["user_name"],
+                "start_time": start_dt,
+                "end_time": end_time,
+                "raw_duration_seconds": raw_duration_seconds,
+                "deducted_seconds": deducted_seconds,
+                "duration_seconds": final_duration_seconds,
+                "penalty_applied": True,
+                "total_completed_shifts": total_shifts,
+                "total_lifetime_seconds": total_seconds,
+            }
+            return True, result_data, "Mesai AFK zaman aşımı ve ceza uygulanarak sonlandırıldı."
 
     async def update_last_verified(
         self, guild_id: int, user_id: int, verified_at: Optional[datetime] = None,
@@ -348,14 +373,16 @@ class DatabaseManager:
         if shift_id is not None:
             query = """
                 UPDATE shifts
-                SET last_verified_at = ?, verification_sent_at = NULL
+                SET last_verified_at = ?, verification_sent_at = NULL,
+                    captcha_session = NULL, captcha_target = NULL
                 WHERE id = ? AND guild_id = ? AND user_id = ? AND status = 'ACTIVE'
             """
             params = (verified_at.isoformat(), shift_id, guild_id, user_id)
         else:
             query = """
                 UPDATE shifts
-                SET last_verified_at = ?, verification_sent_at = NULL
+                SET last_verified_at = ?, verification_sent_at = NULL,
+                    captcha_session = NULL, captcha_target = NULL
                 WHERE guild_id = ? AND user_id = ? AND status = 'ACTIVE'
             """
             params = (verified_at.isoformat(), guild_id, user_id)
@@ -369,11 +396,14 @@ class DatabaseManager:
     async def set_verification_sent(
         self, guild_id: int, user_id: int, sent_at: Optional[datetime] = None,
         shift_id: Optional[int] = None,
+        captcha_session: Optional[str] = None,
+        captcha_target: Optional[str] = None,
     ) -> bool:
         """
         Kullanıcıya AFK doğrulama mesajı gönderildiğinde zaman damgasını işler.
         shift_id verilirse yalnızca o mesai hâlâ aktifse ve bekleyen bir doğrulaması yoksa işaretlenir;
         False dönerse doğrulama mesajı gönderilmemelidir.
+        captcha_session / captcha_target, gönderilen CAPTCHA'nın oturum ID'si ve doğru cevabıdır.
         """
         if sent_at is None:
             sent_at = datetime.now(timezone.utc)
@@ -383,11 +413,11 @@ class DatabaseManager:
         if shift_id is not None:
             query = """
                 UPDATE shifts
-                SET verification_sent_at = ?
+                SET verification_sent_at = ?, captcha_session = ?, captcha_target = ?
                 WHERE id = ? AND guild_id = ? AND user_id = ? AND status = 'ACTIVE'
                   AND verification_sent_at IS NULL
             """
-            params = (sent_at.isoformat(), shift_id, guild_id, user_id)
+            params = (sent_at.isoformat(), captcha_session, captcha_target, shift_id, guild_id, user_id)
         else:
             query = """
                 UPDATE shifts
@@ -402,23 +432,87 @@ class DatabaseManager:
                 await conn.commit()
                 return cursor.rowcount > 0
 
-    async def clear_pending_verifications(self) -> int:
+    async def refresh_pending_verifications(self, now: Optional[datetime] = None) -> Tuple[int, int]:
         """
-        Bot açılışında çağrılır. CAPTCHA butonları yalnızca bellekte tutulduğu için yeniden
-        başlatmada kaybolur; cevaplanamayacak bekleyen doğrulamalar sıfırlanır ki kullanıcı
-        haksız AFK cezası almasın. Tracker bir sonraki turda yeni CAPTCHA gönderir.
+        Bot açılışında çağrılır.
+        - Oturumu kayıtlı bekleyen CAPTCHA'lar yeniden başlatmadan sonra da tıklanabilir; bot kapalıyken
+          geçen süre kullanıcının aleyhine işlemesin diye yanıt süreleri şimdiden yeniden başlatılır.
+        - Oturumu olmayan (eski sürümden kalma, artık tıklanamayan) bekleyen doğrulamalar sıfırlanır;
+          tracker bir sonraki turda yeni CAPTCHA gönderir.
+        Dönüş: (süresi yenilenen, sıfırlanan)
         """
+        now = now or datetime.now(timezone.utc)
         async with self._lock:
             async with aiosqlite.connect(self.db_path) as conn:
-                cursor = await conn.execute(
+                refreshed = await conn.execute(
                     """
-                    UPDATE shifts
-                    SET verification_sent_at = NULL
+                    UPDATE shifts SET verification_sent_at = ?
                     WHERE status = 'ACTIVE' AND verification_sent_at IS NOT NULL
+                      AND captcha_session IS NOT NULL
+                    """,
+                    (now.isoformat(),)
+                )
+                cleared = await conn.execute(
+                    """
+                    UPDATE shifts SET verification_sent_at = NULL, captcha_target = NULL
+                    WHERE status = 'ACTIVE' AND verification_sent_at IS NOT NULL
+                      AND captcha_session IS NULL
                     """
                 )
                 await conn.commit()
-                return cursor.rowcount
+                return refreshed.rowcount, cleared.rowcount
+
+    async def resolve_captcha(
+        self,
+        shift_id: int,
+        user_id: int,
+        session_id: str,
+        chosen_name: str,
+        now: Optional[datetime] = None,
+        note: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """
+        Bir CAPTCHA tıklamasını atomik olarak (tek kilit içinde) sonuçlandırır.
+
+        Dönüş: (sonuç, veri)
+          "verified" -> doğru cevap; doğrulama kaydedildi. veri: {"guild_id", "target"}
+          "failed"   -> yanlış cevap; mesai AFK cezasıyla kapatıldı. veri: end_shift_afk verisi + "target"
+          "stale"    -> CAPTCHA artık geçerli değil, hiçbir şey değişmedi. veri["reason"]:
+                        "not_found" | "closed" (veri["status"] ile) | "already_resolved" | "superseded"
+        """
+        now = now or datetime.now(timezone.utc)
+        async with self._lock:
+            shift = await self._get_shift_by_id(shift_id)
+            if not shift or shift["user_id"] != user_id:
+                return "stale", {"reason": "not_found"}
+            if shift["status"] != "ACTIVE":
+                return "stale", {"reason": "closed", "status": shift["status"], "guild_id": shift["guild_id"]}
+            if shift["captcha_session"] != session_id:
+                reason = "already_resolved" if shift["captcha_session"] is None else "superseded"
+                return "stale", {"reason": reason, "guild_id": shift["guild_id"]}
+
+            target = shift["captcha_target"]
+            if chosen_name == target:
+                async with aiosqlite.connect(self.db_path) as conn:
+                    await conn.execute(
+                        """
+                        UPDATE shifts
+                        SET last_verified_at = ?, verification_sent_at = NULL,
+                            captcha_session = NULL, captcha_target = NULL
+                        WHERE id = ? AND status = 'ACTIVE' AND captcha_session = ?
+                        """,
+                        (now.isoformat(), shift_id, session_id)
+                    )
+                    await conn.commit()
+                return "verified", {"guild_id": shift["guild_id"], "target": target}
+
+            ok, data, msg = await self._end_shift_afk_locked(
+                shift["guild_id"], user_id, now, note, shift_id=shift_id
+            )
+            if not ok or not data:
+                return "stale", {"reason": "closed", "status": shift["status"], "guild_id": shift["guild_id"]}
+            data["target"] = target
+            return "failed", data
 
     async def get_all_active_shifts(self, guild_id: int) -> List[Dict[str, Any]]:
         """Sunucuda devam eden tüm aktif mesaileri listeler."""

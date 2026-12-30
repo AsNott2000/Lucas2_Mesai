@@ -58,6 +58,14 @@ CAPTCHA_ITEMS_POOL: List[Dict[str, str]] = [
     {"name": "Kamera", "emoji": "📷"},
 ]
 
+def build_captcha_custom_id(shift_id: int, user_id: int, session_id: str, idx: int) -> str:
+    """CAPTCHA butonunun custom_id'si: cpt:<mesai_id>:<kullanici_id>:<oturum>:<sira>"""
+    return f"cpt:{shift_id}:{user_id}:{session_id}:{idx}"
+
+def find_item_emoji(name: str) -> str:
+    """Havuzdaki bir nesnenin emojisini döndürür (bulunamazsa ❔)."""
+    return next((item["emoji"] for item in CAPTCHA_ITEMS_POOL if item["name"] == name), "❔")
+
 def generate_captcha_challenge(
     user_id: int,
     guild_id: Optional[int] = None,
@@ -93,11 +101,12 @@ def generate_captcha_challenge(
     ]
     random.shuffle(selected_raw)
     
-    # 4. CaptchaOption nesnelerini benzersiz custom_id ile oluştur
+    # 4. CaptchaOption nesnelerini benzersiz custom_id ile oluştur.
+    # custom_id kullanıcının Discord istemcisine gider; doğru cevabı ASLA içermemeli
+    # (aksi halde bir bot/otomatik tıklayıcı doğru butonu okuyabilir). Cevap veritabanında tutulur.
     options: List[CaptchaOption] = []
     for idx, opt in enumerate(selected_raw):
-        correct_tag = "1" if opt["is_correct"] else "0"
-        opt_custom_id = f"cpt_{session_id}_{idx}_{correct_tag}"
+        opt_custom_id = build_captcha_custom_id(shift_id or 0, user_id, session_id, idx)
         options.append(
             CaptchaOption(
                 name=opt["name"],

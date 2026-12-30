@@ -9,6 +9,7 @@ from database import db
 from views.shift_view import ShiftView
 from views.admin_view import AdminView
 from views.afk_view import AFKVerificationView
+from views.captcha_view import CaptchaButton
 from services.panel_manager import panel_manager
 
 # Loglama Yapılandırması
@@ -40,18 +41,23 @@ class Lucas2MesaiBot(commands.Bot):
         await db.init_db()
         logger.info(f"Veritabanı hazır: {config.DATABASE_PATH}")
 
-        # CAPTCHA butonları yalnızca bellekte tutulur; yeniden başlatmadan önce gönderilmiş ve
-        # artık tıklanamayacak CAPTCHA'lar yüzünden kimse haksız AFK cezası almasın.
-        cleared = await db.clear_pending_verifications()
-        if cleared:
-            logger.info(f"Yeniden başlatma öncesinden kalan {cleared} bekleyen CAPTCHA sıfırlandı; yenileri gönderilecek.")
+        # Bekleyen CAPTCHA'lar yeniden başlatmadan sonra da tıklanabilir (CaptchaButton kalıcıdır);
+        # bot kapalıyken geçen süre kullanıcının aleyhine işlemesin diye yanıt süreleri yenilenir.
+        # Eski sürümden kalan, artık tıklanamayan CAPTCHA'lar sıfırlanır ve yenileri gönderilir.
+        refreshed, cleared = await db.refresh_pending_verifications()
+        if refreshed or cleared:
+            logger.info(
+                f"Bekleyen CAPTCHA'lar: {refreshed} tanesinin yanıt süresi yenilendi, "
+                f"{cleared} eski tanesi sıfırlandı (yenileri gönderilecek)."
+            )
 
         # Kalıcı (Persistent) View bileşenlerini kaydet
         # Bu işlem sayesinde bot yeniden başlatılsa bile eski butonlar çalışmaya devam eder
         self.add_view(ShiftView())
         self.add_view(AdminView())
         self.add_view(AFKVerificationView())
-        logger.info("Kalıcı View bileşenleri (ShiftView, AdminView, AFKVerificationView) başarıyla kaydedildi.")
+        self.add_dynamic_items(CaptchaButton)
+        logger.info("Kalıcı View bileşenleri (ShiftView, AdminView, AFKVerificationView, CaptchaButton) başarıyla kaydedildi.")
 
         # Cog modüllerini yükle
         cogs = ["cogs.shift_cog", "cogs.admin_cog", "cogs.tracker_cog", "cogs.backup_cog", "cogs.connection_cog"]

@@ -1,66 +1,184 @@
 import logging
+import time
 from datetime import datetime, timezone
-from typing import Optional, Callable
+from types import SimpleNamespace
+from typing import Optional
+
 import discord
 
 from config import config
 from database import db
-from services.captcha_service import CaptchaChallenge, CaptchaOption
+from services.captcha_service import CaptchaChallenge, build_captcha_custom_id, find_item_emoji
 from services.panel_manager import panel_manager
 from utils.formatters import (
     create_captcha_success_embed,
     create_captcha_failed_embed,
+    create_captcha_stale_embed,
     create_error_embed,
-    create_warning_embed,
     create_log_embed,
     format_duration,
 )
 
 logger = logging.getLogger("Lucas2MesaiBot.CaptchaView")
 
-class CaptchaVerificationView(discord.ui.View):
+CAPTCHA_CUSTOM_ID_TEMPLATE = (
+    r"cpt:(?P<shift_id>\d+):(?P<user_id>\d+):(?P<session>[0-9a-f]+):(?P<idx>\d+)"
+)
+
+
+class CaptchaButton(discord.ui.DynamicItem[discord.ui.Button], template=CAPTCHA_CUSTOM_ID_TEMPLATE):
     """
-    Kullanıcıya özel oluşturulan dinamik CAPTCHA doğrulama View'i.
-    Tek kullanımlık butonlar, rastgele şıklar ve anti-spam mekanizması içerir.
+    Kalıcı CAPTCHA butonu.
+
+    Gereken her şey custom_id'de (mesai, kullanıcı, oturum, sıra) ve veritabanında (doğru cevap)
+    tutulur; bellekte durum yoktur. Bu sayede bot yeniden başlasa, CAPTCHA tamamlanmış ya da
+    süresi dolmuş olsa bile her tıklama bu sınıfa ulaşır ve kullanıcıya anlamlı bir cevap verilir.
     """
 
     def __init__(
         self,
-        challenge: CaptchaChallenge,
-        bot: Optional[discord.Client] = None,
-        message: Optional[discord.Message] = None
+        shift_id: int,
+        user_id: int,
+        session_id: str,
+        idx: int,
+        *,
+        label: Optional[str] = None,
+        emoji=None,
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+        disabled: bool = False,
     ):
-        super().__init__(timeout=float(challenge.timeout_seconds))
-        self.challenge = challenge
-        self.bot = bot
-        self.message = message
-        self._build_buttons()
-
-    def _build_buttons(self) -> None:
-        """Challenge seçeneklerine göre dinamik butonları view'e ekler."""
-        self.clear_items()
-        for opt in self.challenge.options:
-            button = discord.ui.Button(
-                label=opt.name,
-                emoji=opt.emoji,
-                style=discord.ButtonStyle.secondary,
-                custom_id=opt.custom_id
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                emoji=emoji,
+                style=style,
+                disabled=disabled,
+                custom_id=build_captcha_custom_id(shift_id, user_id, session_id, idx),
             )
-            button.callback = self._create_callback(opt)
-            self.add_item(button)
+        )
+        self.shift_id = shift_id
+        self.user_id = user_id
+        self.session_id = session_id
+        self.idx = idx
 
-    def _create_callback(self, option: CaptchaOption) -> Callable:
-        """Her buton için özel tıklama callback işleyicisini bağlar."""
-        async def button_callback(interaction: discord.Interaction):
-            await self._handle_selection(interaction, option)
-        return button_callback
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(
+            int(match["shift_id"]),
+            int(match["user_id"]),
+            match["session"],
+            int(match["idx"]),
+            label=item.label,
+            emoji=item.emoji,
+            style=item.style,
+            disabled=item.disabled,
+        )
 
-    async def _handle_selection(self, interaction: discord.Interaction, option: CaptchaOption) -> None:
-        """Kullanıcının buton tıklamasını doğrular, doğru/yanlış aksiyonlarını yürütür."""
-        user = interaction.user
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await handle_captcha_click(interaction, self)
 
-        # 1. Yetki Kontrolü: Yalnızca hedef personel tıklayabilir
-        if user.id != self.challenge.user_id:
+
+class CaptchaVerificationView(discord.ui.View):
+    """
+    Bir CAPTCHA mesajının butonları.
+    Yalnızca CaptchaButton (DynamicItem) içerdiği için discord.py bu view'i mesaja bağlı olarak
+    bellekte saklamaz; tıklamalar custom_id kalıbı üzerinden CaptchaButton'a yönlendirilir.
+    """
+
+    def __init__(self, challenge: CaptchaChallenge):
+        super().__init__(timeout=None)
+        self.challenge = challenge
+        for idx, opt in enumerate(challenge.options):
+            self.add_item(
+                CaptchaButton(
+                    challenge.shift_id or 0,
+                    challenge.user_id,
+                    challenge.session_id,
+                    idx,
+                    label=opt.name,
+                    emoji=opt.emoji,
+                )
+            )
+
+
+def build_locked_view(
+    clicked: CaptchaButton,
+    chosen_style: Optional[discord.ButtonStyle] = None,
+) -> discord.ui.View:
+    """
+    Mesajdaki tüm CAPTCHA butonlarını devre dışı bırakılmış olarak yeniden oluşturur.
+    chosen_style verilirse tıklanan buton o renkte (yeşil/kırmızı) gösterilir.
+    """
+    source = clicked.view.children if clicked.view is not None else [clicked]
+    pattern = CaptchaButton.__discord_ui_compiled_template__
+    view = discord.ui.View(timeout=None)
+    for child in source:
+        btn = child.item if isinstance(child, discord.ui.DynamicItem) else child
+        if not isinstance(btn, discord.ui.Button) or not btn.custom_id:
+            continue
+        match = pattern.fullmatch(btn.custom_id)
+        if not match:
+            continue
+        is_clicked = btn.custom_id == clicked.custom_id
+        view.add_item(
+            CaptchaButton(
+                int(match["shift_id"]),
+                int(match["user_id"]),
+                match["session"],
+                int(match["idx"]),
+                label=btn.label,
+                emoji=btn.emoji,
+                style=chosen_style if (chosen_style and is_clicked) else discord.ButtonStyle.secondary,
+                disabled=True,
+            )
+        )
+    return view
+
+
+async def _acknowledge(interaction: discord.Interaction, locked_view: discord.ui.View) -> bool:
+    """
+    Discord'a 3 saniye içinde cevap verir: veritabanı işinden ÖNCE butonları kilitler.
+    Tıklama bota zaten geç ulaştıysa Discord reddeder; o durumda False döner.
+    """
+    try:
+        if interaction.message is not None:
+            await interaction.response.edit_message(view=locked_view)
+        else:
+            await interaction.response.defer()
+        return True
+    except discord.HTTPException:
+        return False
+
+
+async def _show_result(
+    interaction: discord.Interaction, acked: bool, embed: discord.Embed, view: discord.ui.View
+) -> None:
+    """
+    Sonucu gösterir. Etkileşim üzerinden düzenleme mümkün değilse mesajı doğrudan düzenler;
+    böylece ekranda asla cevaplanmamış görünen bir CAPTCHA kalmaz.
+    """
+    if acked:
+        try:
+            await interaction.edit_original_response(embed=embed, view=view)
+            return
+        except discord.HTTPException as e:
+            logger.warning(f"CAPTCHA sonucu etkileşim üzerinden gösterilemedi ({e}); mesaj doğrudan düzenleniyor.")
+
+    if interaction.message is not None:
+        try:
+            await interaction.message.edit(embed=embed, view=view)
+        except discord.HTTPException as e:
+            logger.warning(f"CAPTCHA mesajı düzenlenemedi: {e}")
+
+
+async def handle_captcha_click(interaction: discord.Interaction, button: CaptchaButton) -> None:
+    """Bir CAPTCHA butonuna tıklanmasını işler."""
+    user = interaction.user
+    arrival_delay = (datetime.now(timezone.utc) - interaction.created_at).total_seconds()
+
+    # 1. Yetki: yalnızca CAPTCHA'nın sahibi (kanal yedeğinde başkaları da görebilir)
+    if user.id != button.user_id:
+        try:
             await interaction.response.send_message(
                 embed=create_error_embed(
                     "Yetkisiz İşlem",
@@ -68,116 +186,73 @@ class CaptchaVerificationView(discord.ui.View):
                 ),
                 ephemeral=True
             )
-            return
+        except discord.HTTPException:
+            pass
+        return
 
-        # 2. Oturum Durumu Kontrolü (Çift tıklama önleme)
-        if self.challenge.solved or self.challenge.failed:
-            await interaction.response.send_message(
-                embed=create_error_embed("Oturum Tamamlandı", "Bu doğrulama oturumu zaten tamamlanmıştır."),
-                ephemeral=True
-            )
-            return
+    chosen_name = button.item.label or ""
+    chosen_emoji = str(button.item.emoji) if button.item.emoji else ""
 
-        # 3. Butonları anında devre dışı bırak
-        for item in self.children:
-            if isinstance(item, discord.ui.Button):
-                item.disabled = True
-                if item.custom_id == option.custom_id:
-                    item.style = discord.ButtonStyle.success if option.is_correct else discord.ButtonStyle.danger
-
-        # 4. Doğru Seçim Durumu
-        if option.is_correct:
-            self.challenge.solved = True
-            now = datetime.now(timezone.utc)
-
-            # Veritabanında doğrulamayı güncelle
-            guild_id = self.challenge.guild_id or interaction.guild_id
-            if guild_id and self.challenge.shift_id is not None:
-                # Yalnızca CAPTCHA'nın gönderildiği mesaiyi doğrula
-                updated = await db.update_last_verified(
-                    guild_id, user.id, now, shift_id=self.challenge.shift_id
-                )
-                if not updated:
-                    await self._respond_stale(interaction)
-                    return
-                logger.info(f"Kullanıcı {user.display_name} (ID: {user.id}) CAPTCHA'yı başarıyla tamamladı (Sunucu: {guild_id}).")
-            elif guild_id:
-                await db.update_last_verified(guild_id, user.id, now)
-                logger.info(f"Kullanıcı {user.display_name} (ID: {user.id}) CAPTCHA'yı başarıyla tamamladı (Sunucu: {guild_id}).")
-            else:
-                # DM üzerinden yanıtlandıysa aktif mesaileri bul ve güncelle
-                active_shifts = await db.get_all_active_shifts_global()
-                user_shifts = [s for s in active_shifts if s["user_id"] == user.id]
-                for s in user_shifts:
-                    await db.update_last_verified(s["guild_id"], user.id, now)
-                logger.info(f"Kullanıcı {user.display_name} (ID: {user.id}) DM üzerinden CAPTCHA'yı başarıyla tamamladı.")
-
-            success_embed = create_captcha_success_embed(user, self.challenge)
-            try:
-                if interaction.message:
-                    await interaction.response.edit_message(embed=success_embed, view=self)
-                else:
-                    await interaction.response.send_message(embed=success_embed, ephemeral=True)
-            except Exception as e:
-                logger.warning(f"CAPTCHA başarı mesajı düzenlenirken hata: {e}")
-            self.stop()
-            return
-
-        # 5. Yanlış Seçim Durumu: Mesaiyi Ceza ile Kapat
-        self.challenge.failed = True
-        now = datetime.now(timezone.utc)
-        guild_id = self.challenge.guild_id or interaction.guild_id
-
-        if not guild_id:
-            active_shifts = await db.get_all_active_shifts_global()
-            user_shifts = [s for s in active_shifts if s["user_id"] == user.id]
-            guild_id = user_shifts[0]["guild_id"] if user_shifts else None
-
-        guild = self.bot.get_guild(guild_id) if (self.bot and guild_id) else getattr(interaction, "guild", None)
-
-        success, result_data, msg = await db.end_shift_afk(
-            guild_id=guild_id or 0,
-            user_id=user.id,
-            end_time=now,
-            note=f"CAPTCHA Başarısız / AFK ({config.AFK_PENALTY_MINUTES} dk kesildi)",
-            shift_id=self.challenge.shift_id,
+    # 2. Önce cevap ver (butonları kilitle), sonra işlem yap
+    ack_started = time.monotonic()
+    acked = await _acknowledge(interaction, build_locked_view(button))
+    if not acked:
+        logger.warning(
+            f"CAPTCHA tıklaması Discord'a zamanında onaylanamadı (kullanıcı ID {user.id}, "
+            f"bota ulaşma gecikmesi {arrival_delay:.1f} sn, onay denemesi {time.monotonic() - ack_started:.1f} sn). "
+            f"İşlem yine de yapılıyor, mesaj doğrudan güncellenecek."
         )
 
-        if not success and self.challenge.shift_id is not None:
-            # CAPTCHA'nın ait olduğu mesai artık aktif değil; kullanıcının diğer mesaisine ceza uygulanmaz
-            await self._respond_stale(interaction)
-            return
+    # 3. Veritabanında atomik olarak sonuçlandır
+    now = datetime.now(timezone.utc)
+    outcome, data = await db.resolve_captcha(
+        shift_id=button.shift_id,
+        user_id=user.id,
+        session_id=button.session_id,
+        chosen_name=chosen_name,
+        now=now,
+        note=f"CAPTCHA Başarısız / Hatalı Seçim ({config.AFK_PENALTY_MINUTES} dk kesildi)",
+    )
 
-        duration_sec = result_data["duration_seconds"] if result_data else 0
-        raw_duration_sec = result_data.get("raw_duration_seconds", duration_sec) if result_data else 0
-        deducted_sec = result_data.get("deducted_seconds", 0) if result_data else 0
+    # 4. Sonucu göster
+    if outcome == "verified":
+        logger.info(
+            f"Kullanıcı {user.display_name} (ID: {user.id}) CAPTCHA'yı başarıyla tamamladı "
+            f"(Sunucu: {data['guild_id']}, ulaşma gecikmesi {arrival_delay:.1f} sn)."
+        )
+        target = SimpleNamespace(target_name=data["target"], target_emoji=find_item_emoji(data["target"]))
+        await _show_result(
+            interaction, acked,
+            create_captcha_success_embed(user, target),
+            build_locked_view(button, discord.ButtonStyle.success),
+        )
+        return
 
+    if outcome == "failed":
+        duration_sec = data["duration_seconds"]
+        raw_duration_sec = data.get("raw_duration_seconds", duration_sec)
+        deducted_sec = data.get("deducted_seconds", 0)
         logger.warning(
-            f"Kullanıcı {user.display_name} (ID: {user.id}) CAPTCHA'da yanlış butona bastı ({option.name}). "
+            f"Kullanıcı {user.display_name} (ID: {user.id}) CAPTCHA'da yanlış butona bastı ({chosen_name}). "
             f"Mesai sonlandırıldı (Ceza: {deducted_sec} sn)."
         )
-
-        failed_embed = create_captcha_failed_embed(
-            user=user,
-            target_name=self.challenge.target_name,
-            target_emoji=self.challenge.target_emoji,
-            chosen_name=option.name,
-            chosen_emoji=option.emoji,
-            duration_seconds=duration_sec,
-            raw_duration_seconds=raw_duration_sec,
-            deducted_seconds=deducted_sec,
-            penalty_minutes=config.AFK_PENALTY_MINUTES
+        await _show_result(
+            interaction, acked,
+            create_captcha_failed_embed(
+                user=user,
+                target_name=data["target"],
+                target_emoji=find_item_emoji(data["target"]),
+                chosen_name=chosen_name,
+                chosen_emoji=chosen_emoji,
+                duration_seconds=duration_sec,
+                raw_duration_seconds=raw_duration_sec,
+                deducted_seconds=deducted_sec,
+                penalty_minutes=config.AFK_PENALTY_MINUTES
+            ),
+            build_locked_view(button, discord.ButtonStyle.danger),
         )
 
-        try:
-            if interaction.message:
-                await interaction.response.edit_message(embed=failed_embed, view=self)
-            else:
-                await interaction.response.send_message(embed=failed_embed, ephemeral=True)
-        except Exception as e:
-            logger.warning(f"CAPTCHA hata mesajı düzenlenirken hata: {e}")
-
-        # Denetim logunu ve panelleri güncelle
+        guild = interaction.client.get_guild(data["guild_id"]) if interaction.client else None
         if guild:
             log_embed = create_log_embed(
                 action_type="AFK_TIMEOUT",
@@ -186,46 +261,21 @@ class CaptchaVerificationView(discord.ui.View):
                     "⏱️ Ham Oturum Süresi": format_duration(raw_duration_sec),
                     "⚠️ Uygulanan Ceza": f"-{format_duration(deducted_sec)} ({config.AFK_PENALTY_MINUTES} dk silindi)",
                     "⌛ Kaydedilen Net Süre": format_duration(duration_sec),
-                    "📌 Kapatma Nedeni": f"CAPTCHA Hatalı Seçim ({option.name}) - {config.AFK_PENALTY_MINUTES} dk ceza",
+                    "📌 Kapatma Nedeni": f"CAPTCHA Hatalı Seçim ({chosen_name}) - {config.AFK_PENALTY_MINUTES} dk ceza",
                     "🕒 Kapatılma Zamanı": f"<t:{int(now.timestamp())}:F>"
                 }
             )
             await panel_manager.send_audit_log(guild, log_embed)
             await panel_manager.update_all_panels(guild)
+        return
 
-        self.stop()
-
-    async def _respond_stale(self, interaction: discord.Interaction) -> None:
-        """CAPTCHA'nın ait olduğu mesai artık aktif değilse kullanıcıyı bilgilendirir."""
-        logger.info(
-            f"Kullanıcı ID {self.challenge.user_id} geçersiz bir CAPTCHA'yı yanıtladı "
-            f"(mesai #{self.challenge.shift_id} artık aktif değil); işlem yapılmadı."
-        )
-        embed = create_warning_embed(
-            title="Doğrulama Artık Geçerli Değil",
-            message=(
-                "Bu doğrulama, artık aktif olmayan bir mesaiye aitti "
-                "(mesai bitirilmiş veya süre aşımı nedeniyle kapatılmış).\n\n"
-                "Mevcut mesainiz bu işlemden **etkilenmedi**."
-            ),
-        )
-        try:
-            if interaction.message:
-                await interaction.response.edit_message(embed=embed, view=self)
-            else:
-                await interaction.response.send_message(embed=embed, ephemeral=True)
-        except Exception as e:
-            logger.warning(f"Geçersiz CAPTCHA mesajı düzenlenirken hata: {e}")
-        self.stop()
-
-    async def on_timeout(self) -> None:
-        """Zaman aşımı durumunda butonları devre dışı bırakır."""
-        if not self.challenge.solved and not self.challenge.failed:
-            for item in self.children:
-                if isinstance(item, discord.ui.Button):
-                    item.disabled = True
-            if self.message:
-                try:
-                    await self.message.edit(view=self)
-                except Exception:
-                    pass
+    # outcome == "stale": tamamlanmış / süresi dolmuş / yerine yenisi gelmiş CAPTCHA
+    logger.info(
+        f"Kullanıcı ID {user.id} geçersiz bir CAPTCHA'yı yanıtladı "
+        f"(mesai #{button.shift_id}, neden: {data.get('reason')}, durum: {data.get('status')}); işlem yapılmadı."
+    )
+    await _show_result(
+        interaction, acked,
+        create_captcha_stale_embed(data.get("reason", "closed"), data.get("status")),
+        build_locked_view(button),
+    )

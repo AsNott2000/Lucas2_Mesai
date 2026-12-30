@@ -443,6 +443,12 @@ def create_afk_timeout_embed(
     embed.timestamp = datetime.now(timezone.utc)
     return embed
 
+def format_timeout_text(seconds: int) -> str:
+    """Yanıt süresini okunabilir metne çevirir: 900 -> '15 dakika', 90 -> '1 dk 30 sn'."""
+    if seconds >= 60 and seconds % 60 == 0:
+        return f"{seconds // 60} dakika"
+    return format_duration(seconds)
+
 def create_captcha_prompt_embed(
     user: discord.User | discord.Member,
     target_name: str,
@@ -452,6 +458,7 @@ def create_captcha_prompt_embed(
     penalty_minutes: int = 45
 ) -> discord.Embed:
     """Kullanıcıya CAPTCHA hedef nesne seçimini soran interaktif güvenlik embedi."""
+    timeout_text = format_timeout_text(timeout_seconds)
     embed = discord.Embed(
         title="🧩 GÜVENLİK & CAPTCHA DOĞRULAMASI",
         description=(
@@ -460,9 +467,9 @@ def create_captcha_prompt_embed(
             f"Bot veya otomatik tıklama kullanımını önlemek amacıyla lütfen aşağıdaki güvenlik görevini tamamlayınız.\n\n"
             f"🎯 **HEDEF GÖREV:**\n"
             f"Lütfen aşağıdaki butonlardan **\"{target_name}\"** ({target_emoji}) olan seçeneğe tıklayınız.\n\n"
-            f"⏳ **Yanıt Süreniz:** `{timeout_seconds} saniye` (1 Dakika)\n\n"
+            f"⏳ **Yanıt Süreniz:** **{timeout_text}**\n\n"
             f"⚠️ **CEZA UYARISI:**\n"
-            f"• **Yanlış butona basarsanız** veya **{timeout_seconds} saniye içinde yanıt vermezseniz** mesainiz anında kapatılır.\n"
+            f"• **Yanlış butona basarsanız** veya **{timeout_text} içinde yanıt vermezseniz** mesainiz anında kapatılır.\n"
             f"• Toplam mesainizden **son {penalty_minutes} dakika silinir/kesilir**."
         ),
         color=0xE67E22  # Orange
@@ -527,6 +534,39 @@ def create_captcha_failed_embed(
         color=0xE74C3C  # Danger Red
     )
     embed.set_footer(text="Lucas2 Anti-Bot & Güvenlik Sistemi • Ceza Uygulandı")
+    embed.timestamp = datetime.now(timezone.utc)
+    return embed
+
+CAPTCHA_STALE_MESSAGES = {
+    "already_resolved": (
+        "Doğrulama Zaten Tamamlandı",
+        "Bu doğrulamayı daha önce başarıyla yanıtladınız.\n\nMesainiz **kesintisiz devam ediyor**, tekrar işlem yapmanıza gerek yok.",
+    ),
+    "superseded": (
+        "Bu Doğrulamanın Yerine Yenisi Gönderildi",
+        "Bu eski bir doğrulama mesajı. Lütfen size gelen **en son** doğrulama mesajını yanıtlayın.\n\nMesainiz bu tıklamadan **etkilenmedi**.",
+    ),
+    "afk_closed": (
+        "Doğrulamanın Süresi Doldu",
+        "Bu doğrulama süresi içinde yanıtlanmadığı için mesainiz **AFK nedeniyle kapatılmıştı**.\n\n"
+        "Göreve devam ediyorsanız lütfen mesai kanalından yeni bir mesai başlatın.",
+    ),
+    "closed": (
+        "Doğrulama Artık Geçerli Değil",
+        "Bu doğrulama, artık aktif olmayan bir mesaiye aitti (mesai bitirilmiş veya kapatılmış).\n\n"
+        "Mevcut mesainiz bu işlemden **etkilenmedi**.",
+    ),
+}
+
+def create_captcha_stale_embed(reason: str, status: Optional[str] = None) -> discord.Embed:
+    """Geçersiz (tamamlanmış, süresi dolmuş, yerine yenisi gelmiş) bir CAPTCHA'ya tıklandığında gösterilir."""
+    key = reason
+    if reason in ("closed", "not_found"):
+        key = "afk_closed" if status == "AFK_CLOSED" else "closed"
+    title, message = CAPTCHA_STALE_MESSAGES.get(key, CAPTCHA_STALE_MESSAGES["closed"])
+    color = 0x2ECC71 if key == "already_resolved" else 0x95A5A6
+    embed = discord.Embed(title=f"ℹ️ {title}", description=message, color=color)
+    embed.set_footer(text="Lucas2 Anti-Bot & CAPTCHA Güvenlik Sistemi")
     embed.timestamp = datetime.now(timezone.utc)
     return embed
 

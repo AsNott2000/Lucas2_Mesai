@@ -18,7 +18,7 @@ import discord
 from config import config
 from database import db
 from services.captcha_service import generate_captcha_challenge
-from views.captcha_view import CaptchaVerificationView
+from tests.captcha_helpers import FakeInteraction, FakeUser, click, option_index, send_captcha
 from cogs.tracker_cog import TrackerCog
 
 
@@ -32,26 +32,6 @@ class MockUser:
         self.name = display_name.lower()
         self.mention = f"<@{user_id}>"
         self.send = AsyncMock()
-
-
-class MockInteractionResponse:
-    def __init__(self):
-        self.last_embed = None
-
-    async def edit_message(self, embed=None, view=None):
-        self.last_embed = embed
-
-    async def send_message(self, content=None, embed=None, ephemeral=False):
-        self.last_embed = embed
-
-
-class MockInteraction:
-    def __init__(self, user, guild_id=GUILD_ID):
-        self.user = user
-        self.guild_id = guild_id
-        self.guild = None
-        self.response = MockInteractionResponse()
-        self.message = discord.Object(id=1)
 
 
 def make_tracker(guild):
@@ -131,7 +111,7 @@ class TestRaceConditions(unittest.IsolatedAsyncioTestCase):
         ok, shift, _ = await db.start_shift(GUILD_ID, user_id, "RaceUser", start)
         self.assertTrue(ok)
         sent_at = now - timedelta(minutes=config.AFK_TIMEOUT_MINUTES, seconds=1)
-        await db.set_verification_sent(GUILD_ID, user_id, sent_at)
+        self.challenge, _ = await send_captcha(GUILD_ID, user_id, shift["id"], sent_at)
         return shift
 
     # ------------------------------------------------------------------
@@ -190,20 +170,18 @@ class TestRaceConditions(unittest.IsolatedAsyncioTestCase):
           3. kullanıcı     -> CAPTCHA doğru buton (update_last_verified, verification_sent_at=NULL)
           4. tracker_loop  -> eski snapshot'a göre süre aşıldı -> end_shift_afk()
         """
-        user = MockUser(2001)
+        user = FakeUser(2001)
         shift = await self._start_shift_with_expired_captcha(user.id)
-
-        challenge = generate_captcha_challenge(user_id=user.id, guild_id=GUILD_ID, shift_id=shift["id"])
-        view = CaptchaVerificationView(challenge=challenge)
-        correct = next(o for o in challenge.options if o.is_correct)
+        challenge = self.challenge
+        holder = {}
 
         async def user_solves_captcha(_uid):
-            await view._handle_selection(MockInteraction(user), correct)
+            holder["i"] = await click(challenge, option_index(challenge, True), FakeInteraction(user))
 
         cog = make_tracker(make_guild(user_solves_captcha))
         await cog.tracker_loop.coro(cog)
 
-        self.assertTrue(challenge.solved, "Ön koşul: CAPTCHA doğru çözülmüş olmalı")
+        self.assertIn("Başarıyla Doğrulandı", holder["i"].final_title(), "Ön koşul: CAPTCHA doğru çözülmüş olmalı")
         row = await get_shift(shift["id"])
         self.assertEqual(
             row["status"], "ACTIVE",
@@ -251,62 +229,54 @@ class TestRaceConditions(unittest.IsolatedAsyncioTestCase):
         sonra DM'deki ESKİ CAPTCHA'da yanlış butona basarsa yeni mesai kapanmamalı.
         (CAPTCHA view'i 15 dk boyunca aktif kalıyor ve hangi mesaiye ait olduğunu bilmiyor.)
         """
-        user = MockUser(4001)
+        user = FakeUser(4001)
         _, old_shift, _ = await db.start_shift(GUILD_ID, user.id, "RaceUser",
                                                datetime.now(timezone.utc) - timedelta(minutes=50))
-
-        challenge = generate_captcha_challenge(user_id=user.id, guild_id=GUILD_ID, shift_id=old_shift["id"])
-        old_view = CaptchaVerificationView(challenge=challenge)
+        challenge, _ = await send_captcha(GUILD_ID, user.id, old_shift["id"])
 
         await db.end_shift(GUILD_ID, user.id)
         _, new_shift, _ = await db.start_shift(GUILD_ID, user.id, "RaceUser")
 
-        wrong = next(o for o in challenge.options if not o.is_correct)
-        interaction = MockInteraction(user)
-        await old_view._handle_selection(interaction, wrong)
+        interaction = await click(challenge, option_index(challenge, False), FakeInteraction(user))
 
         new_row = await get_shift(new_shift["id"])
         self.assertEqual(
             new_row["status"], "ACTIVE",
             f"Eski mesaiye ait CAPTCHA, yeni mesaiyi '{new_row['status']}' olarak kapattı."
         )
-        self.assertIn("Geçerli Değil", interaction.response.last_embed.title)
+        self.assertIn("Geçerli Değil", interaction.final_title())
         self.assertEqual((await get_shift(old_shift["id"]))["status"], "COMPLETED")
 
     async def test_stale_captcha_correct_click_does_not_verify_new_shift(self):
         """Eski CAPTCHA'da doğru butona basmak, yeni mesainin doğrulama zamanını değiştirmemeli."""
-        user = MockUser(4002)
+        user = FakeUser(4002)
         _, old_shift, _ = await db.start_shift(GUILD_ID, user.id, "RaceUser")
-        challenge = generate_captcha_challenge(user_id=user.id, guild_id=GUILD_ID, shift_id=old_shift["id"])
-        old_view = CaptchaVerificationView(challenge=challenge)
+        challenge, _ = await send_captcha(GUILD_ID, user.id, old_shift["id"])
 
         await db.end_shift(GUILD_ID, user.id)
         _, new_shift, _ = await db.start_shift(GUILD_ID, user.id, "RaceUser")
         sent_at = datetime.now(timezone.utc)
-        await db.set_verification_sent(GUILD_ID, user.id, sent_at, shift_id=new_shift["id"])
+        await send_captcha(GUILD_ID, user.id, new_shift["id"], sent_at)
 
-        correct = next(o for o in challenge.options if o.is_correct)
-        interaction = MockInteraction(user)
-        await old_view._handle_selection(interaction, correct)
+        interaction = await click(challenge, option_index(challenge, True), FakeInteraction(user))
 
         new_row = await get_shift(new_shift["id"])
         self.assertEqual(new_row["verification_sent_at"], sent_at.isoformat(),
                          "Yeni mesaiye gönderilen CAPTCHA, eski CAPTCHA ile çözülmüş sayılmamalı")
-        self.assertIn("Geçerli Değil", interaction.response.last_embed.title)
+        self.assertIn("Geçerli Değil", interaction.final_title())
 
     async def test_correct_click_after_afk_close_is_not_reported_as_success(self):
         """Tracker mesaiyi AFK ile kapattıktan sonra CAPTCHA'ya basılırsa 'başarılı' denmemeli."""
-        user = MockUser(4003)
+        user = FakeUser(4003)
         shift = await self._start_shift_with_expired_captcha(user.id)
-        challenge = generate_captcha_challenge(user_id=user.id, guild_id=GUILD_ID, shift_id=shift["id"])
-        view = CaptchaVerificationView(challenge=challenge)
+        challenge = self.challenge
 
         await db.end_shift_afk(GUILD_ID, user.id, shift_id=shift["id"])
 
-        interaction = MockInteraction(user)
-        await view._handle_selection(interaction, next(o for o in challenge.options if o.is_correct))
+        interaction = await click(challenge, option_index(challenge, True), FakeInteraction(user))
 
-        self.assertIn("Geçerli Değil", interaction.response.last_embed.title)
+        self.assertIn("Süresi Doldu", interaction.final_title())
+        self.assertNotIn("Başarıyla", interaction.final_title())
         self.assertEqual((await get_shift(shift["id"]))["status"], "AFK_CLOSED")
 
     # ------------------------------------------------------------------
@@ -328,7 +298,11 @@ class TestRaceConditions(unittest.IsolatedAsyncioTestCase):
         user.send.assert_awaited_once()
         view = user.send.await_args.kwargs["view"]
         self.assertEqual(view.challenge.shift_id, shift["id"])
-        self.assertIsNotNone((await get_shift(shift["id"]))["verification_sent_at"])
+        row = await get_shift(shift["id"])
+        self.assertIsNotNone(row["verification_sent_at"])
+        self.assertEqual(row["captcha_session"], view.challenge.session_id)
+        self.assertEqual(row["captcha_target"], view.challenge.target_name)
+        self.assertTrue(all(c.custom_id.startswith(f"cpt:{shift['id']}:") for c in view.children))
 
     async def test_tracker_skips_captcha_when_shift_changed_after_snapshot(self):
         """Snapshot'tan sonra mesai yenilendiyse, eski mesai için CAPTCHA gönderilmemeli."""
@@ -348,24 +322,43 @@ class TestRaceConditions(unittest.IsolatedAsyncioTestCase):
         user.send.assert_not_awaited()
         self.assertIsNone((await get_shift(holder["new"]["id"]))["verification_sent_at"])
 
-    async def test_restart_clears_pending_captchas(self):
-        """Yeniden başlatmada bekleyen CAPTCHA'lar sıfırlanmalı; doğrulanmamış diğer alanlar korunmalı."""
+    async def test_restart_refreshes_pending_captchas(self):
+        """
+        Yeniden başlatmada: oturumu kayıtlı bekleyen CAPTCHA tıklanabilir kalır ve yanıt süresi yenilenir;
+        eski sürümden kalan (oturumsuz, tıklanamaz) CAPTCHA sıfırlanır; kapanmış mesailere dokunulmaz.
+        """
         pending = await self._start_shift_with_expired_captcha(6001)
-        _, normal, _ = await db.start_shift(GUILD_ID, 6002, "Normal")
+        session_before = (await get_shift(pending["id"]))["captcha_session"]
+
+        _, legacy, _ = await db.start_shift(GUILD_ID, 6002, "Legacy")
+        await db.set_verification_sent(GUILD_ID, 6002)   # eski sürüm: oturum bilgisi yok
+
         _, closed, _ = await db.start_shift(GUILD_ID, 6003, "Closed")
         await db.set_verification_sent(GUILD_ID, 6003)
         await db.end_shift(GUILD_ID, 6003)
 
-        cleared = await db.clear_pending_verifications()
+        restart_at = datetime.now(timezone.utc)
+        refreshed, cleared = await db.refresh_pending_verifications(restart_at)
 
-        self.assertEqual(cleared, 1)
+        self.assertEqual((refreshed, cleared), (1, 1))
         row = await get_shift(pending["id"])
-        self.assertIsNone(row["verification_sent_at"])
-        self.assertEqual(row["status"], "ACTIVE")
-        self.assertEqual(row["last_verified_at"], pending["last_verified_at"])
+        self.assertEqual(row["verification_sent_at"], restart_at.isoformat())
+        self.assertEqual(row["captcha_session"], session_before, "Bekleyen CAPTCHA geçerli kalmalı")
+        self.assertIsNone((await get_shift(legacy["id"]))["verification_sent_at"])
         self.assertIsNotNone((await get_shift(closed["id"]))["verification_sent_at"],
                              "Kapanmış mesailerin geçmiş kaydı değiştirilmemeli")
 
+    async def test_refreshed_captcha_is_not_closed_by_tracker(self):
+        """Yeniden başlatmadan sonra tracker, süresi yenilenen CAPTCHA'yı hemen AFK ile kapatmamalı."""
+        shift = await self._start_shift_with_expired_captcha(6004)
+        await db.refresh_pending_verifications()
+
+        async def nothing_happens(_uid):
+            pass
+
+        cog = make_tracker(make_guild(nothing_happens))
+        await cog.tracker_loop.coro(cog)
+        self.assertEqual((await get_shift(shift["id"]))["status"], "ACTIVE")
 
 if __name__ == "__main__":
     unittest.main()

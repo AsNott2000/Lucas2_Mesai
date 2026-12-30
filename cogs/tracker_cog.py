@@ -18,6 +18,7 @@ from utils.formatters import (
     create_log_embed,
     parse_iso_or_datetime,
     format_duration,
+    format_timeout_text,
 )
 
 logger = logging.getLogger("Lucas2MesaiBot.TrackerCog")
@@ -130,7 +131,21 @@ class TrackerCog(commands.Cog):
         shift_id: Optional[int] = None,
     ):
         """Kullanıcıya DM veya kanal üzerinden 45 dakikalık dinamik CAPTCHA doğrulama mesajı gönderir."""
-        claimed = await db.set_verification_sent(guild.id, user_id, now, shift_id=shift_id)
+        timeout_sec = config.AFK_TIMEOUT_MINUTES * 60
+        challenge = generate_captcha_challenge(
+            user_id=user_id,
+            guild_id=guild.id,
+            option_count=4,
+            timeout_seconds=timeout_sec,
+            shift_id=shift_id
+        )
+
+        # Oturum ID'si ve doğru cevap "gönderildi" işaretiyle birlikte atomik olarak kaydedilir;
+        # tıklamalar (bot yeniden başlasa bile) buradan doğrulanır.
+        claimed = await db.set_verification_sent(
+            guild.id, user_id, now, shift_id=shift_id,
+            captcha_session=challenge.session_id, captcha_target=challenge.target_name,
+        )
         if shift_id is not None and not claimed:
             # Snapshot'tan sonra mesai kapandı/değişti veya zaten bekleyen bir doğrulaması var
             logger.info(f"Kullanıcı ID {user_id} için CAPTCHA atlandı: mesai #{shift_id} artık uygun değil.")
@@ -147,15 +162,6 @@ class TrackerCog(commands.Cog):
             logger.warning(f"Kullanıcı ID {user_id} Discord üzerinde bulunamadı.")
             return
 
-        timeout_sec = config.AFK_TIMEOUT_MINUTES * 60
-        challenge = generate_captcha_challenge(
-            user_id=user_id,
-            guild_id=guild.id,
-            option_count=4,
-            timeout_seconds=timeout_sec,
-            shift_id=shift_id
-        )
-
         embed = create_captcha_prompt_embed(
             user=user_obj,
             target_name=challenge.target_name,
@@ -164,12 +170,11 @@ class TrackerCog(commands.Cog):
             timeout_seconds=timeout_sec,
             penalty_minutes=config.AFK_PENALTY_MINUTES
         )
-        view = CaptchaVerificationView(challenge=challenge, bot=self.bot)
+        view = CaptchaVerificationView(challenge=challenge)
 
         dm_sent = False
         try:
-            sent_msg = await user_obj.send(embed=embed, view=view)
-            view.message = sent_msg
+            await user_obj.send(embed=embed, view=view)
             dm_sent = True
             logger.info(f"Kullanıcıya ({user_obj.name}) DM üzerinden CAPTCHA doğrulama mesajı gönderildi (Hedef: {challenge.target_name}).")
         except (discord.Forbidden, discord.HTTPException):
@@ -185,13 +190,12 @@ class TrackerCog(commands.Cog):
             )
             if mesai_ch:
                 try:
-                    sent_msg = await mesai_ch.send(
-                        content=f"⚠️ {member.mention} **Güvenlik / CAPTCHA Doğrulaması:** DM kutunuz kapalı olduğu için buraya iletildi! Lütfen {timeout_sec} saniye içinde doğru seçeneği tıklayınız (Aksi halde son {config.AFK_PENALTY_MINUTES} dakikanız silinecektir):",
+                    await mesai_ch.send(
+                        content=f"⚠️ {member.mention} **Güvenlik / CAPTCHA Doğrulaması:** DM kutunuz kapalı olduğu için buraya iletildi! Lütfen {format_timeout_text(timeout_sec)} içinde doğru seçeneği tıklayınız (Aksi halde son {config.AFK_PENALTY_MINUTES} dakikanız silinecektir):",
                         embed=embed,
                         view=view,
                         delete_after=timeout_sec
                     )
-                    view.message = sent_msg
                 except Exception as e:
                     logger.warning(f"Kanal üzerinden CAPTCHA uyarısı gönderilemedi: {e}")
 
