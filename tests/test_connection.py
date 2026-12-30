@@ -1,6 +1,9 @@
+import logging
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
 
 from services.connection_monitor import ConnectionMonitor
 from cogs.connection_cog import ConnectionCog
@@ -78,6 +81,32 @@ class TestOutageEmbedAndLogging(unittest.TestCase):
             cfg.DISCORD_TOKEN = "token"
             bot_module.main()
             bot_cls.return_value.run.assert_called_once_with("token", log_handler=None)
+
+
+class TestInteractionDelayLogging(unittest.IsolatedAsyncioTestCase):
+    """Madde 4: Tıklamanın bota ne kadar geç ulaştığı loglanmalı."""
+
+    def make_interaction(self, delay: float):
+        interaction = MagicMock()
+        interaction.created_at = datetime.now(timezone.utc) - timedelta(seconds=delay)
+        interaction.data = {"custom_id": "cpt:1:2:abc:0"}
+        interaction.type = discord.InteractionType.component
+        interaction.user.id = 42
+        return interaction
+
+    async def test_slow_interaction_is_logged(self):
+        cog = ConnectionCog(MagicMock())
+        with self.assertLogs("Lucas2MesaiBot.ConnectionCog", level="WARNING") as logs:
+            await cog.on_interaction(self.make_interaction(2.6))
+        self.assertIn("2.6 sn gecikmeyle", logs.output[0])
+        self.assertIn("cpt:1:2:abc:0", logs.output[0])
+
+    async def test_fast_interaction_is_not_warned(self):
+        cog = ConnectionCog(MagicMock())
+        logger = logging.getLogger("Lucas2MesaiBot.ConnectionCog")
+        with patch.object(logger, "warning") as warn:
+            await cog.on_interaction(self.make_interaction(0.2))
+        warn.assert_not_called()
 
 
 if __name__ == "__main__":
